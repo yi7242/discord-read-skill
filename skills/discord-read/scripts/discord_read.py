@@ -25,8 +25,11 @@ DATE は 2026-10-01 や 2026-10-01T09:00 の形式。日時の表示とタイム
 """
 import argparse
 import getpass
+import hashlib
 import json
+import math
 import os
+import random
 import sys
 import time
 import urllib.error
@@ -39,6 +42,11 @@ API = "https://discord.com/api/v10"
 USER_AGENT = "discord-read-skill (https://github.com/yi7242/discord-read-skill, 1.0)"
 LOCAL_TZ = datetime.now().astimezone().tzinfo
 DISCORD_EPOCH_MS = 1420070400000
+MAX_RETRIES = 8
+MAX_RETRY_WAIT_SEC = 60.0
+CACHE_TTL_SEC = 300
+LOCK_WAIT_SEC = 15.0
+LOCK_STALE_SEC = 30.0
 TEXTLIKE = {0, 2, 5, 13, 15, 16}  # text, voice, announcement, stage, forum, media
 THREAD_TYPES = {10, 11, 12}
 TYPE_NAMES = {0: "text", 2: "voice", 5: "news", 13: "stage", 15: "forum", 16: "media",
@@ -81,20 +89,74 @@ class ApiError(Exception):
         self.code = code
 
 
+def default_cache_dir():
+    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+    return Path(base) / "discord-read"
+
+
+def _cache_ttl():
+    raw = os.environ.get("DISCORD_READ_CACHE_TTL")
+    if raw is None:
+        return CACHE_TTL_SEC
+    try:
+        val = float(raw)
+    except ValueError:
+        return CACHE_TTL_SEC
+    if not math.isfinite(val):
+        return CACHE_TTL_SEC
+    return max(0.0, val)
+
+
+def _parse_nonneg_finite(val):
+    try:
+        num = float(val)
+    except (ValueError, TypeError):
+        return None
+    return num if math.isfinite(num) and num >= 0 else None
+
+
+def _retry_delay(err, attempt):
+    retry_after = None
+    try:
+        raw = err.read().decode("utf-8", "replace")
+    except OSError:
+        raw = ""
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            retry_after = _parse_nonneg_finite(data.get("retry_after"))
+    except ValueError:
+        pass
+    if retry_after is None and err.headers:
+        for hdr in ("Retry-After", "X-RateLimit-Reset-After"):
+            retry_after = _parse_nonneg_finite(err.headers.get(hdr))
+            if retry_after is not None:
+                break
+    if retry_after is None:
+        base = min(16.0, 0.5 * (2 ** attempt))
+    else:
+        base = min(MAX_RETRY_WAIT_SEC, retry_after)
+    # 並列プロセスが同時に再試行して再び 429 になるのを避けるためジッターを足す
+    jitter_cap = min(2.0, 0.5 + 0.25 * attempt)
+    return base + random.uniform(0.1, jitter_cap)
+
+
 def api(path, params=None, token=None):
     url = API + path
     if params:
         url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
     req = urllib.request.Request(url, headers={
         "Authorization": f"Bot {token or TOKEN}", "User-Agent": USER_AGENT})
-    for _ in range(5):
+    for attempt in range(MAX_RETRIES):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             if e.code == 429:
-                time.sleep(float(json.load(e).get("retry_after", 1)) + 0.1)
-                continue
+                if attempt + 1 < MAX_RETRIES:
+                    time.sleep(_retry_delay(e, attempt))
+                    continue
+                raise ApiError(429, path, "rate limited too many times")
             raise ApiError(e.code, path, e.read().decode("utf-8", "replace")[:300])
     raise ApiError(429, path, "rate limited too many times")
 
@@ -103,40 +165,177 @@ def api(path, params=None, token=None):
 
 _guilds = None
 _channels = None
+_channels_from_cache = False
 
 
-def guilds():
+def _cache_key(token):
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _read_disk_cache(path, ttl):
+    if ttl <= 0 or not path.exists():
+        return None
+    for _ in range(4):
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8"))
+            break
+        except PermissionError:
+            time.sleep(0.02)
+        except (OSError, ValueError):
+            return None
+    else:
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("data"), list):
+        return None
+    try:
+        age = time.time() - float(obj.get("fetched_at", 0))
+    except (TypeError, ValueError):
+        return None
+    return obj["data"] if 0 <= age < ttl else None
+
+
+def _write_disk_cache(path, data):
+    tmp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{random.randint(0, 999999)}.tmp"
+        tmp.write_text(json.dumps({"fetched_at": time.time(), "data": data}, ensure_ascii=False),
+                       encoding="utf-8")
+        try:
+            tmp.chmod(0o600)
+        except OSError:
+            pass
+        for _ in range(5):
+            try:
+                os.replace(tmp, path)
+                tmp = None
+                return
+            except PermissionError:
+                time.sleep(0.02)
+    except OSError:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _try_acquire_lock(lock_path):
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+        return True
+    except FileExistsError:
+        return False
+    except OSError:
+        return None
+
+
+def _cached_fetch(kind, fetcher, refresh=False):
+    ttl = _cache_ttl()
+    if ttl <= 0:
+        return fetcher(), False
+    key = _cache_key(TOKEN)
+    cache_dir = default_cache_dir()
+    cache_path = cache_dir / f"{kind}-{key}.json"
+    lock_path = cache_dir / f"{kind}-{key}.lock"
+    if not refresh:
+        cached = _read_disk_cache(cache_path, ttl)
+        if cached is not None:
+            return cached, True
+
+    deadline = time.monotonic() + LOCK_WAIT_SEC
+    acquired = False
+    while True:
+        state = _try_acquire_lock(lock_path)
+        if state is True:
+            acquired = True
+            break
+        if state is None:
+            break
+        if not refresh:
+            cached = _read_disk_cache(cache_path, ttl)
+            if cached is not None:
+                return cached, True
+        stale_unlinked = False
+        try:
+            if time.time() - lock_path.stat().st_mtime > LOCK_STALE_SEC:
+                lock_path.unlink()
+                stale_unlinked = True
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            break
+        if stale_unlinked:
+            continue
+        time.sleep(random.uniform(0.05, 0.15))
+
+    try:
+        if not refresh:
+            cached = _read_disk_cache(cache_path, ttl)
+            if cached is not None:
+                return cached, True
+        data = fetcher()
+        _write_disk_cache(cache_path, data)
+        return data, False
+    finally:
+        if acquired:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+
+
+def guilds(refresh=False):
     global _guilds
-    if _guilds is None:
-        _guilds = api("/users/@me/guilds")
+    if refresh or _guilds is None:
+        _guilds, _ = _cached_fetch("guilds", lambda: api("/users/@me/guilds"), refresh=refresh)
     return _guilds
 
 
-def all_channels():
-    global _channels
-    if _channels is None:
-        _channels = []
-        for g in guilds():
-            for c in api(f"/guilds/{g['id']}/channels"):
-                c["_guild"] = g["name"]
-                _channels.append(c)
-            try:
-                threads = api(f"/guilds/{g['id']}/threads/active").get("threads", [])
-            except ApiError:
-                threads = []  # 権限がなければスレッドなしで続ける
-            for t in threads:
-                t["_guild"] = g["name"]
-                _channels.append(t)
+def _fetch_all_channels(refresh=False):
+    out = []
+    for g in guilds(refresh=refresh):
+        for c in api(f"/guilds/{g['id']}/channels"):
+            c["_guild"] = g["name"]
+            out.append(c)
+        try:
+            threads = api(f"/guilds/{g['id']}/threads/active").get("threads", [])
+        except ApiError:
+            threads = []  # 権限がなければスレッドなしで続ける
+        for t in threads:
+            t["_guild"] = g["name"]
+            out.append(t)
+    return out
+
+
+def all_channels(refresh=False):
+    global _channels, _channels_from_cache
+    if refresh or _channels is None:
+        _channels, _channels_from_cache = _cached_fetch(
+            "channels", lambda: _fetch_all_channels(refresh=refresh), refresh=refresh)
     return _channels
+
+
+def _match_channel(ch, channels):
+    name = ch.lstrip("#").lower()
+    cands = [c for c in channels if c["type"] in TEXTLIKE | THREAD_TYPES]
+    exact = [c for c in cands if c["name"].lower() == name]
+    return exact or [c for c in cands if name in c["name"].lower()]
 
 
 def resolve(ch):
     if ch.isdigit():
         return ch
-    name = ch.lstrip("#").lower()
-    cands = [c for c in all_channels() if c["type"] in TEXTLIKE | THREAD_TYPES]
-    exact = [c for c in cands if c["name"].lower() == name]
-    hits = exact or [c for c in cands if name in c["name"].lower()]
+    hits = _match_channel(ch, all_channels())
+    if not hits and _channels_from_cache:
+        hits = _match_channel(ch, all_channels(refresh=True))
     if len(hits) == 1:
         return hits[0]["id"]
     if not hits:
@@ -323,7 +522,7 @@ def cmd_check(a):
     app = api("/applications/@me")
     ok = bool(app.get("flags", 0) & MESSAGE_CONTENT_FLAGS)
     print(f"Message Content Intent: {'有効' if ok else '無効（本文が空で返る。Developer Portal の Bot ページで有効にする）'}")
-    gs = guilds()
+    gs = guilds(refresh=True)
     print(f"servers: {len(gs)}")
     for g in gs:
         print(f"  {g['id']}  {g['name']}")
